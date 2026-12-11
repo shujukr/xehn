@@ -121,7 +121,11 @@ func TestDiagFileIsEnvGated(t *testing.T) {
 // The paint-path primitive wrappers must not create a brush per call: that was
 // the 3.3 GDI objects/second leak the cache replaced.
 func TestPaintPrimitivesUseTheBrushCache(t *testing.T) {
-	body := readSource(t, "gui_draw_windows.go")
+	// Normalise CRLF before slicing: git checks these files out with
+	// core.autocrlf=true on Windows, and the "\n}\n" search below then finds
+	// nothing — the test failed on every Windows checkout, not just a broken
+	// one. readSource stays byte-exact for the other assertions.
+	body := strings.ReplaceAll(readSource(t, "gui_draw_windows.go"), "\r\n", "\n")
 	for _, fn := range []string{"fillRect", "fillRound"} {
 		i := strings.Index(body, "func (u *natUI) "+fn+"(")
 		if i < 0 {
