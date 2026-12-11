@@ -116,6 +116,13 @@ const (
 	// into a multi-minute walk through dead nodes. It was six, which at 32s a
 	// relay is the 3-minute connect users reported.
 	openvpnMaxAttempts = 4
+	// openvpnRelayFloor is the minimum number of relays a connect tries when it
+	// has fewer carriers than openvpnMaxAttempts. With a single working base
+	// endpoint, four attempts meant four of twenty-four relays — the other
+	// twenty were never dialled, and "clicking connect does nothing" was really
+	// "the four it tried happened to be dead". Once the path is proven the
+	// handshake window drops to 14s, so this stays bounded in time.
+	openvpnRelayFloor = 8
 	// openvpnWarmupWindow is how long one relay gets to complete its OpenVPN
 	// handshake. mihomo detaches the handshake from the inbound dial (see
 	// openvpnHandshakeTimeout), so the outbound itself is the thing being
@@ -248,6 +255,10 @@ func runConnectCmd(ctx context.Context, opts options) error {
 
 func runConnectInner(ctx context.Context, opts options) error {
 	chainUserProto = ""
+	// A connect is the user asking for a session: whatever made them stop last
+	// time no longer applies, and a stale marker would make the guard refuse to
+	// auto-recover this one.
+	clearUserDisconnect()
 	// Only a user-initiated connect applies the downlink floor. A health
 	// repair calls startAndVerify directly and must never refuse a working
 	// tunnel just because the network is slow at that moment.
@@ -449,11 +460,7 @@ func runConnectInner(ctx context.Context, opts options) error {
 	// (best-first) order until one passes live tunnel verification.
 	var cands []cachedEndpoint
 	if opts.pick != "" {
-		best, ok := pickForced(results, opts.pick)
-		if !ok {
-			return fmt.Errorf("endpoint %q not in the cached scan (is -proto correct? try --scan-now)", opts.pick)
-		}
-		cands = []cachedEndpoint{best}
+		cands = pinnedOrFallback(opts, results, stageMsg, "connect")
 	} else {
 		for _, ce := range results {
 			if ce.Working && ce.Endpoint != "" {
@@ -701,11 +708,7 @@ func runConnectPsiphon(ctx context.Context, opts options) error {
 	}
 	var cands []cachedEndpoint
 	if opts.pick != "" {
-		best, ok := pickForced(results, opts.pick)
-		if !ok {
-			return fmt.Errorf("endpoint %q not in the cached scan (is -proto correct? try --scan-now)", opts.pick)
-		}
-		cands = []cachedEndpoint{best}
+		cands = pinnedOrFallback(opts, results, stageMsg, "connect")
 	} else {
 		for _, ce := range results {
 			if ce.Working && ce.Endpoint != "" {
@@ -887,11 +890,7 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	}
 	var cands []cachedEndpoint
 	if opts.pick != "" {
-		best, ok := pickForced(results, opts.pick)
-		if !ok {
-			return fmt.Errorf("endpoint %q not in the cached scan (is -proto correct? try --scan-now)", opts.pick)
-		}
-		cands = []cachedEndpoint{best}
+		cands = pinnedOrFallback(opts, results, stageMsg, "connect")
 	} else {
 		for _, ce := range results {
 			if ce.Working && ce.Endpoint != "" {
@@ -991,8 +990,17 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	if measured > 0 {
 		stageMsg(fmt.Sprintf("[%s] 中继速度记忆：%d 个有实测记录，排序已按实测速度优先", label, measured))
 	}
+	// The attempt ceiling is settled here, before the log line, so the number
+	// the user reads is the number the loop will actually run. Logging a stale
+	// constant is how "最多尝试 4 组" appeared over a run that tried eight.
+	attemptCeiling := openvpnMaxAttempts
+	if len(cands) < openvpnMaxAttempts {
+		if perRelay := min(len(relays), openvpnRelayFloor); perRelay > attemptCeiling {
+			attemptCeiling = perRelay
+		}
+	}
 	stageMsg(fmt.Sprintf("[%s] 出口候选：%d 个基础端点 × %d 个 VPN Gate 节点（最多尝试 %d 组）",
-		label, len(cands), len(relays), min(openvpnMaxAttempts, len(cands)*len(relays))))
+		label, len(cands), len(relays), min(attemptCeiling, len(cands)*len(relays))))
 
 	// Attempt order. A pinned relay is the user's explicit choice, so it gets
 	// every base endpoint before anything else is considered: the old nested
@@ -1052,6 +1060,14 @@ func runConnectOpenVPN(ctx context.Context, opts options) error {
 	maxAttempts := openvpnMaxAttempts
 	if pinned {
 		maxAttempts = len(pairs)
+	}
+	// With few carriers the fixed cap can stop the run while most relays were
+	// never tried: the 21:43 report had 1 working base endpoint × 24 relays and
+	// gave up after 4, so twenty relays that might have answered were never
+	// dialled. Give every relay at least one turn, capped so a large pool still
+	// cannot turn one connect into a multi-minute walk.
+	if !pinned {
+		maxAttempts = attemptCeiling
 	}
 	total := min(maxAttempts, len(pairs))
 
@@ -2251,6 +2267,8 @@ func runDisconnectCmd(ctx context.Context, opts options) error {
 	state.OpenVPNRegion = ""
 	state.OpenVPNNode = nil
 	_ = saveState(state)
+	// Tell the auto-reconnect this was a deliberate stop, not an outage.
+	markUserDisconnect()
 	// The core is stopped, so nothing holds the tunnel adapter open any more.
 	// Closing a wintun handle leaves the device installed (measured), so
 	// without this the disconnect still adds one 本地连接 N to Network

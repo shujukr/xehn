@@ -46,6 +46,16 @@ const (
 	// health check and repair. Exactly one owner at a time, enforced by O_EXCL
 	// and confirmed by whether that pid still runs - see claimHealthOwner.
 	healthOwnerFile = "health-owner"
+	// proxyTakebackLimit is how many consecutive 10s ticks may be spent
+	// wrestling the host proxy back from another client before the guard
+	// settles into a slow retry. It is a budget for the burst, never a
+	// lifetime cap: a grab that ends resets it (see the loop below).
+	proxyTakebackLimit = 3
+	// proxyRetakeInterval spaces the retries once the burst is spent. Another
+	// Clash-family client can hold WinINET for hours; giving up on the proxy
+	// must not mean giving up on the tunnel, so the guard keeps trying at this
+	// cadence until the other client quits or the session ends.
+	proxyRetakeInterval = 2 * time.Minute
 )
 
 // ---------------------------------------------------------------------------
@@ -156,6 +166,62 @@ type healthResult struct {
 	ExitIP   string
 	ExitIPv6 string
 	Err      error
+}
+
+// proxyTakebackDue decides whether this tick may spend a write trying to take
+// the host proxy back. The first proxyTakebackLimit grabs are immediate — a
+// one-off rewrite by another client is common and should be undone at once.
+// After that the guard drops to proxyRetakeInterval, because a client that
+// keeps rewriting WinINET will keep doing it, and hammering the registry every
+// ten seconds forever is a worse bug than losing the race.
+//
+// The budget must never expire into "stop caring": that is what turned a live
+// tunnel into a reported outage at 21:57.
+func proxyTakebackDue(takebacks int, lastTry, now time.Time) bool {
+	if takebacks < proxyTakebackLimit {
+		return true
+	}
+	return lastTry.IsZero() || now.Sub(lastTry) >= proxyRetakeInterval
+}
+
+// failOpenHostProxy hands the machine its own network back while the tunnel is
+// being rebuilt.
+//
+// System-proxy capture is all-or-nothing: while WinINET points at the mixed
+// port, a dead core takes every program on the box offline, not just the
+// browser that needed the tunnel. A repair can take a minute or more (scan,
+// handshake, data-plane verify), and staying dark for that whole window is the
+// "代理软件一出问题，所有程序都断线" report.
+//
+// Restoring the pre-connect snapshot during the repair makes the machine fall
+// back to its own connection: domestic sites keep working, the foreign ones
+// fail until the tunnel is back. The repair itself re-installs the proxy in
+// startAndVerify, so this never needs an explicit "close" call.
+//
+// It is a no-op for TUN (no WinINET involvement), -no-proxy sessions (we never
+// owned it) and sessions whose proxy write was blocked (we never got it).
+func failOpenHostProxy(st clientState, logf func(string)) {
+	if st.TUN || st.NoProxy || st.ProxyWarn != "" || st.MixedPort <= 0 {
+		return
+	}
+	if !core.SystemProxyEnabledAt(st.MixedPort) {
+		return
+	}
+	if len(st.ProxySnap) > 0 {
+		var snap core.ProxySnapshot
+		if json.Unmarshal(st.ProxySnap, &snap) == nil {
+			if err := core.UnsetSystemProxy(&snap); err == nil {
+				logf("隧道故障：已临时关闭系统代理，本机先走直连；修复成功后会重新接管")
+				return
+			}
+		}
+	}
+	// No usable snapshot: switching the proxy off is still better than aiming
+	// the whole machine at a port whose core just died.
+	off := &core.ProxySnapshot{}
+	if err := core.UnsetSystemProxy(off); err == nil {
+		logf("隧道故障：已临时关闭系统代理，本机先走直连；修复成功后会重新接管")
+	}
 }
 
 // healthVerdict is what one data-plane check means for the session: how many
@@ -677,8 +743,20 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, logf func(string)) (
 		return clientState{}, false
 	}
 
-	const maxAttempts = 4
+	// 8, not 4: a repair used to spend its whole budget on one dead base
+	// endpoint, so four VPN Gate relays were never four chances at a working
+	// tunnel. With handshakeOnlyTries below, a healthy underlay now still gets
+	// its relays, and a dead one is abandoned early instead of swallowing the
+	// budget.
+	const maxAttempts = 8
+	// A handshake timeout says nothing about the relay: the underlay endpoint is
+	// what could not carry the tunnel. Trying four relays on one dead base
+	// endpoint spends the whole budget without ever testing the suspicion that
+	// matters, which is exactly what happened in the 12:52 report — four
+	// VPN Gate nodes in a row against 8.35.211.82, then "no usable node".
+	const handshakeOnlyTries = 2
 	attempts := 0
+	handshakeFails := 0
 	for _, ce := range bases {
 		for i := range relays {
 			if attempts >= maxAttempts || ctx.Err() != nil {
@@ -704,8 +782,21 @@ func repairOpenVPNOnce(ctx context.Context, st clientState, logf func(string)) (
 					markVPNGateFailed(node.id())
 				}
 				logf(fmt.Sprintf("出口 %s 修复失败: %v", node.id(), serr))
+				// A handshake timeout is the base endpoint failing to carry the
+				// tunnel, not the relay refusing it. After a couple of those,
+				// stop burning relays on this endpoint and move to the next one.
+				if isHandshakeTimeout(serr) {
+					handshakeFails++
+					if handshakeFails >= handshakeOnlyTries {
+						logf(fmt.Sprintf("基础端点 %s 连续 %d 次握手超时，换下一个基础端点", ce.Endpoint, handshakeFails))
+						break
+					}
+				} else {
+					handshakeFails = 0
+				}
 				continue
 			}
+			handshakeFails = 0
 			clearVPNGateFailure(node.id())
 			rememberLastGoodVPNGate(node)
 			if cur, cerr := loadState(); cerr == nil && !cur.Connected {
@@ -752,6 +843,11 @@ func rollbackRepair(state clientState, logf func(string)) {
 // own proxy state, stop the core, and record that nothing is connected. Leaving
 // a lit Connected over a dead port is worse than no connection at all - the
 // machine has no internet either way, but one of them also lies about why.
+//
+// It deliberately does NOT reconnect. It is the low-level teardown every dead
+// end calls, including tests, and spawning a connect from inside it turned a
+// unit test into a fork bomb. The unattended retry is opt-in via
+// giveUpAndMaybeReconnect, which only the guard's own exit paths use.
 func giveUp(logf func(string)) {
 	logf("所有备用端点均无法恢复：正在恢复系统代理并停止核心")
 	if prev, err := loadState(); err == nil {
@@ -803,6 +899,27 @@ func giveUp(logf func(string)) {
 		_ = saveState(prev)
 	}
 	logf("已断开：请重新点击连接（会重新扫描端点）")
+}
+
+// giveUpAndMaybeReconnect is the guard's exit path: tear the dead session down,
+// then try to bring a fresh one up so an unattended machine does not stay
+// offline. Every dead end in the guard loop must call this rather than giveUp —
+// an earlier version wired the retry into only one branch, and the
+// VPN-Gate-exhausted branch (the one users actually hit) returned first.
+//
+// It reports whether a new session came up. The guard keeps its claim across
+// the reconnect and must therefore keep watching the session it just built:
+// returning here used to end the process, so the first successful reconnect
+// left the new tunnel with no guard at all — the "it recovered, then died for
+// good an hour later" report.
+func giveUpAndMaybeReconnect(logf func(string)) bool {
+	last, _ := loadState()
+	giveUp(logf)
+	if reconnectAfterGiveUp(context.Background(), last, logf) {
+		logf("自动重连已建立新会话")
+		return true
+	}
+	return false
 }
 
 // runHealthGuardCmd is the hidden "guard" subcommand connect spawns when it
@@ -880,10 +997,17 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 	var (
 		psiphonRestarts      int
 		psiphonUnderlayFails int
-		// proxyTakebacks bounds the tug-of-war with another client that keeps
-		// rewriting WinINET. Two attempts is enough to survive a one-off grab;
-		// beyond that the honest answer is "this session is not proxied".
-		proxyTakebacks int
+		// proxyTakebacks counts the burst of immediate take-backs; lastProxyTry
+		// paces the slow retries that follow it. proxyLostLogged keeps the
+		// "the tunnel is fine, the host proxy is not ours" line to one entry per
+		// streak instead of one every ten seconds.
+		proxyTakebacks  int
+		lastProxyTry    time.Time
+		proxyLostLogged bool
+		// noProxyRepair marks "the user turned the machine proxy off". The
+		// session is still repaired, but the guard must not switch WinINET back
+		// on behind their back.
+		noProxyRepair bool
 	)
 	for {
 		select {
@@ -903,39 +1027,78 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 			logf("会话已结束，退出守护")
 			return nil
 		}
+		// One data-plane answer drives everything below: whether the tunnel is
+		// alive is the only question that matters, and the proxy is a separate
+		// one. Asking twice also doubled the probe latency on a dead tunnel.
+		res := checkDataPlane(st.MixedPort, st.Family)
 		// TUN mode routes without the WinINET proxy, a -no-proxy session never
 		// had us set it, and a blocked proxy write left it as-is: in all three
 		// the host proxy is not our signal, so only read it when we did set it.
 		if !st.TUN && !st.NoProxy && st.ProxyWarn == "" && !core.SystemProxyEnabledAt(st.MixedPort) {
-			// Another client (v2rayN and friends rewrite WinINET on their own
-			// timer) took the host proxy. Exiting here used to be silent, so the
-			// window kept showing "已连接" while every browser went out directly —
-			// the user believes they are on Psiphon and are actually on their ISP.
-			// Try once to take it back; if that fails, record the loss so the GUI
-			// can stop claiming the tunnel is carrying traffic.
-			if proxyTakebacks < 2 {
-				proxyTakebacks++
-				if _, rerr := core.SetSystemProxy(st.MixedPort); rerr == nil {
-					logf(fmt.Sprintf("系统代理被其它程序改动，已恢复（第 %d 次）", proxyTakebacks))
+			// The host proxy moved off our port. Two very different causes:
+			//
+			//   - another client (v2rayN, Clash Party) rewrote WinINET. It will
+			//     rewrite it again, so a fixed budget of take-backs is not a
+			//     repair: once spent, the guard used to kill a working tunnel
+			//     and call it an outage. That is the 21:57 report — "守护没有
+			//     成功", with a tunnel that was alive the whole time.
+			//   - the proxy is simply off, which may be deliberate.
+			//
+			// Neither is evidence the tunnel is dead, so neither may tear the
+			// session down. A foreign client gets fought on a slow cadence; a
+			// proxy the user switched off is left off, because winning that
+			// tug-of-war against the person using the machine is worse.
+			if !core.SystemProxyPointsElsewhere(st.MixedPort) {
+				markProxyLost(st)
+				if res.OK {
+					fails = 0
+					if !proxyLostLogged {
+						proxyLostLogged = true
+						logf("系统代理已关闭，本次会话不再经过代理（隧道仍在运行，可在设置里重新开启）")
+					}
 					continue
 				}
+				// Proxy off and the tunnel dead: repair, but do not silently
+				// re-enable a proxy the user turned off.
+				noProxyRepair = true
+			}
+			tookBack := false
+			if !noProxyRepair && proxyTakebackDue(proxyTakebacks, lastProxyTry, time.Now()) {
+				proxyTakebacks++
+				lastProxyTry = time.Now()
+				if _, rerr := core.SetSystemProxy(st.MixedPort); rerr == nil {
+					logf(fmt.Sprintf("系统代理被其它程序改动，已恢复（第 %d 次）", proxyTakebacks))
+					clearProxyLost()
+					proxyLostLogged = false
+					tookBack = true
+				}
+			}
+			if tookBack {
+				continue
 			}
 			markProxyLost(st)
-			if core.SystemProxyPointsElsewhere(st.MixedPort) {
-				// Another client holds the proxy: this tunnel carries nothing, and
-				// leaving it lit is the "connected but every page goes direct"
-				// report. End the session honestly.
-				logf("系统代理被其它程序占用，无法恢复：结束本次会话")
-				giveUp(logf)
-				return nil
+			// The tunnel is verified through the mixed port, not through
+			// WinINET: everything that dials 127.0.0.1:port directly still
+			// works. Killing that session because some other client owns the
+			// machine-wide proxy would take a working tunnel away from the user.
+			if res.OK {
+				fails = 0
+				if !proxyLostLogged {
+					proxyLostLogged = true
+					logf(fmt.Sprintf("系统代理被其它程序占用，但隧道本身正常（127.0.0.1:%d 可用）：保留会话，稍后继续尝试接管系统代理", st.MixedPort))
+				}
+				continue
 			}
-			// The proxy is simply off. That may be deliberate (the user switched
-			// to TUN, or is troubleshooting), so keep watching instead of tearing
-			// the session down — the UI already shows 直连中.
-			logf("系统代理已关闭，本次会话不再经过代理（可在设置里重新开启）")
-			return nil
+			// The tunnel is dead too: fall through to the repair paths below and
+			// let them decide, instead of blaming the proxy for a dead exit.
+		} else if proxyTakebacks > 0 || proxyLostLogged {
+			// The host proxy is ours again (or never left): the next grab gets a
+			// fresh burst instead of inheriting an exhausted budget.
+			proxyTakebacks = 0
+			proxyLostLogged = false
+			clearProxyLost()
+			noProxyRepair = false
 		}
-		res := checkDataPlane(st.MixedPort, st.Family)
 		if verdict := judgeHealth(fails, res.OK); !verdict.repair {
 			fails = verdict.fails
 			if res.OK {
@@ -950,6 +1113,12 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 			continue
 		}
 		logf(fmt.Sprintf("数据面探测失败 (%d/%d): %v", healthFailLimit, healthFailLimit, res.Err))
+		// The tunnel is about to be rebuilt, and that takes tens of seconds at
+		// best. Hand the machine its own network back first: with WinINET still
+		// aimed at the dead mixed port, every program on the box is offline
+		// while the repair runs. startAndVerify re-installs the proxy once the
+		// new tunnel verifies, so this is always temporary.
+		failOpenHostProxy(st, logf)
 		// An OpenVPN session is repaired by rotating the VPN Gate relay, not by
 		// rotating the underlay: the relay is the part that churns, and a bare
 		// WARP re-connect would silently drop the exit the user chose.
@@ -967,7 +1136,12 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 				return nil
 			}
 			logf("没有可用的 VPN Gate 节点，结束会话")
-			giveUp(logf)
+			if giveUpAndMaybeReconnect(logf) {
+				fails = 0
+				psiphonRestarts = 0
+				psiphonUnderlayFails = 0
+				continue
+			}
 			return nil
 		}
 		// A Psiphon session is repaired by RESTARTING Psiphon, never by rotating
@@ -990,7 +1164,12 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 				psiphonUnderlayFails++
 				if psiphonUnderlayFails > psiphonUnderlayLimit {
 					logf(fmt.Sprintf("基础协议连续 %d 次重建失败，结束会话", psiphonUnderlayFails))
-					giveUp(logf)
+					if giveUpAndMaybeReconnect(logf) {
+						fails = 0
+						psiphonRestarts = 0
+						psiphonUnderlayFails = 0
+						continue
+					}
 					return nil
 				}
 				repairOpts := optionsFromState(st)
@@ -1018,12 +1197,22 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 					return nil
 				}
 				logf("无法重建基础协议，结束会话")
-				giveUp(logf)
+				if giveUpAndMaybeReconnect(logf) {
+					fails = 0
+					psiphonRestarts = 0
+					psiphonUnderlayFails = 0
+					continue
+				}
 				return nil
 			}
 			if psiphonRestarts >= psiphonRestartLimit {
 				logf(fmt.Sprintf("Psiphon 连续重启 %d 次仍不通，放弃", psiphonRestarts))
-				giveUp(logf)
+				if giveUpAndMaybeReconnect(logf) {
+					fails = 0
+					psiphonRestarts = 0
+					psiphonUnderlayFails = 0
+					continue
+				}
 				return nil
 			}
 			psiphonRestarts++
@@ -1065,7 +1254,15 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 			logf("会话已由用户断开，退出守护")
 			return nil
 		}
-		giveUp(logf)
+		// This is the "every cached endpoint failed, even after a fresh scan"
+		// dead end. giveUpAndMaybeReconnect tears it down and, when the user did
+		// not disconnect on purpose, runs one bounded reconnect.
+		if giveUpAndMaybeReconnect(logf) {
+			fails = 0
+			psiphonRestarts = 0
+			psiphonUnderlayFails = 0
+			continue
+		}
 		return nil
 	}
 }

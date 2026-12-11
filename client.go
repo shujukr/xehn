@@ -2488,6 +2488,32 @@ func pickForced(results []cachedEndpoint, addr string) (cachedEndpoint, bool) {
 	return cachedEndpoint{}, false
 }
 
+// pinnedOrFallback turns a pinned endpoint into the candidate list, degrading
+// to the normal best-first order when the pin is gone.
+//
+// A pin is a preference, not a promise: endpoints die, and the saved address
+// then simply is not in the new scan. Failing the whole connect on that is what
+// "clicked connect three times, nothing happened, only switching protocol
+// worked" looked like — each attempt died on a stale pin before trying a single
+// working endpoint. The pin still wins when it exists; when it does not, this
+// says so and lets the ordinary rotation run.
+func pinnedOrFallback(opts options, results []cachedEndpoint, logf func(string), label string) []cachedEndpoint {
+	if best, ok := pickForced(results, opts.pick); ok {
+		return []cachedEndpoint{best}
+	}
+	logf(fmt.Sprintf("[%s] 固定端点 %s 不在本次扫描结果中（可能已失效），改用自动选择", label, opts.pick))
+	var cands []cachedEndpoint
+	for _, ce := range results {
+		if ce.Working && ce.Endpoint != "" {
+			cands = append(cands, ce)
+		}
+	}
+	if len(cands) > connectMaxAttempts {
+		cands = cands[:connectMaxAttempts]
+	}
+	return cands
+}
+
 // cachedScanFor returns the stored scan for proto, when one exists and is fresh.
 func cachedScanFor(proto string, ipv6 bool) (cachedScan, bool) {
 	store, err := cache.Open(cache.Options{TTL: scanTTL})

@@ -679,9 +679,12 @@ func runNativeGUI(ctx context.Context, _ options) error {
 	u.setWindowIcon()
 	u.invalidate()
 
-	// The licence reminder comes first: it is a condition of using this build,
-	// and it must not be buried under an auto-connect pipeline or a scan.
-	u.showStartupNotice()
+	// The licence reminder is opt-in (settings.json "show_notice"): the same
+	// text is in README and THIRD_PARTY_NOTICES, and a modal on every launch is
+	// friction on a client that lives in the tray.
+	if u.m.set.ShowNotice {
+		u.showStartupNotice()
+	}
 	if u.m.control.Stopped {
 		u.controlStoppedDialog()
 	}
@@ -1519,16 +1522,25 @@ func (u *natUI) statusLoop() {
 						})
 						return
 					}
-					giveUp(logf)
+					// The GUI is the session's owner here, so it must not leave
+					// the user with a dead tunnel and a "click connect" note:
+					// run the same bounded reconnect the detached guard uses.
+					// It re-enters connect, which re-scans and re-verifies, and
+					// then the status loop picks the fresh session up.
+					recovered := giveUpAndMaybeReconnect(logf)
 					u.sync(func() {
 						u.stateEpoch.Add(1)
-						u.m.connected = false
+						u.m.connected = recovered
 						u.m.connecting = false
 						u.m.working = false
 						if st2, lerr := loadState(); lerr == nil {
 							u.m.status = st2
 						}
-						u.addLog("隧道已断开：代理已恢复、核心已停止。请重新点击连接", true)
+						if recovered {
+							u.addLog("已自动重连成功，隧道恢复", false)
+						} else {
+							u.addLog("隧道已断开：代理已恢复、核心已停止。请重新点击连接", true)
+						}
 						u.invalidate()
 					})
 				}(st)

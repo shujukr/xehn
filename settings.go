@@ -172,6 +172,11 @@ type clientSettings struct {
 	// Behaviour.
 	AutoConnect bool `json:"auto_connect"`
 	AutoStart   bool `json:"auto_start"`
+	// ShowNotice re-enables the "Before you start" licence dialog. It defaults
+	// to off: the reminder is already in README and THIRD_PARTY_NOTICES, and a
+	// modal on every launch is friction on a client that is meant to sit in the
+	// tray. Set it back to true in settings.json to see it again.
+	ShowNotice bool `json:"show_notice,omitempty"`
 
 	// ControlCode is this install's remote-control identity: derived from the
 	// machine on Windows, shown on the About page, and checked against the

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -51,6 +52,18 @@ func runWatchdogCmd(args []string) int {
 	}
 	if !clientDied {
 		log.Printf("watchdog: core pid %d exited first (rotation or disconnect) - retiring", *corePID)
+		// A core that dies on its own takes the data plane with it, and the
+		// client is still running: it will notice and repair, but the repair
+		// takes time, and while WinINET still points at the dead mixed port
+		// every program on the machine is offline. Fail open here, at the
+		// instant the port died, rather than waiting for the client's next
+		// health tick.
+		//
+		// The client re-installs the proxy when its repair verifies a new
+		// tunnel, so this never leaves the user un-proxied after a successful
+		// recovery. It is skipped for TUN/-no-proxy sessions, which never
+		// pointed WinINET at us in the first place.
+		failOpenIfCoreGone()
 		return 0
 	}
 
@@ -92,4 +105,34 @@ func runWatchdogCmd(args []string) int {
 
 	log.Printf("watchdog: cleanup done")
 	return 0
+}
+
+// failOpenIfCoreGone restores the machine's own proxy settings when the core
+// this watchdog guarded has exited but the client is still alive.
+//
+// The state file is the authority on what to restore: it carries the snapshot
+// taken at connect. A session that never used WinINET (TUN, -no-proxy, or a
+// blocked proxy write) is left alone.
+func failOpenIfCoreGone() {
+	st, err := loadState()
+	if err != nil || st.TUN || st.NoProxy || st.ProxyWarn != "" || st.MixedPort <= 0 {
+		return
+	}
+	if !core.SystemProxyEnabledAt(st.MixedPort) {
+		return
+	}
+	if len(st.ProxySnap) > 0 {
+		var snap core.ProxySnapshot
+		if json.Unmarshal(st.ProxySnap, &snap) == nil {
+			if uerr := core.UnsetSystemProxy(&snap); uerr == nil {
+				log.Printf("watchdog: core exited; system proxy restored to the pre-connect state (host falls back to direct until the client repairs)")
+				return
+			}
+		}
+	}
+	if cerr := core.ClearSystemProxy(); cerr != nil {
+		log.Printf("watchdog: core exited; clearing system proxy: %v", cerr)
+	} else {
+		log.Printf("watchdog: core exited; system proxy disabled (host falls back to direct until the client repairs)")
+	}
 }
