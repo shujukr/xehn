@@ -200,19 +200,24 @@ func proxyTakebackDue(takebacks int, lastTry, now time.Time) bool {
 //
 // It is a no-op for TUN (no WinINET involvement), -no-proxy sessions (we never
 // owned it) and sessions whose proxy write was blocked (we never got it).
-func failOpenHostProxy(st clientState, logf func(string)) {
+//
+// It reports whether it actually turned the proxy off. The caller must remember
+// that: the guard loop cannot tell "the user switched the proxy off" from "I
+// just switched it off for the repair", and mistaking the second for the first
+// is what left a working tunnel un-proxied for six hours on 2026-12-12.
+func failOpenHostProxy(st clientState, logf func(string)) bool {
 	if st.TUN || st.NoProxy || st.ProxyWarn != "" || st.MixedPort <= 0 {
-		return
+		return false
 	}
 	if !core.SystemProxyEnabledAt(st.MixedPort) {
-		return
+		return false
 	}
 	if len(st.ProxySnap) > 0 {
 		var snap core.ProxySnapshot
 		if json.Unmarshal(st.ProxySnap, &snap) == nil {
 			if err := core.UnsetSystemProxy(&snap); err == nil {
 				logf("隧道故障：已临时关闭系统代理，本机先走直连；修复成功后会重新接管")
-				return
+				return true
 			}
 		}
 	}
@@ -221,7 +226,39 @@ func failOpenHostProxy(st clientState, logf func(string)) {
 	off := &core.ProxySnapshot{}
 	if err := core.UnsetSystemProxy(off); err == nil {
 		logf("隧道故障：已临时关闭系统代理，本机先走直连；修复成功后会重新接管")
+		return true
 	}
+	return false
+}
+
+// restoreHostProxyAfterRepair re-installs the system proxy once a repair has
+// produced a verified tunnel.
+//
+// This is the other half of fail-open. Every repair path has to end here, not
+// just the ones that go through startAndVerify: restarting the Psiphon sidecar
+// and rotating the underlay both leave the host proxy exactly as fail-open left
+// it — off — and a session that is up but not proxied looks identical to a
+// broken one from a browser.
+//
+// It only writes when the proxy is currently off. A proxy that points somewhere
+// else belongs to another client and is the take-back logic's problem, and one
+// that already points at us needs nothing.
+func restoreHostProxyAfterRepair(st clientState, logf func(string)) {
+	if st.TUN || st.NoProxy || st.ProxyWarn != "" || st.MixedPort <= 0 {
+		return
+	}
+	if core.SystemProxyPointsElsewhere(st.MixedPort) {
+		return
+	}
+	if core.SystemProxyEnabledAt(st.MixedPort) {
+		return
+	}
+	if _, err := core.SetSystemProxy(st.MixedPort); err != nil {
+		logf(fmt.Sprintf("修复后重新接管系统代理失败（127.0.0.1:%d）：%v", st.MixedPort, err))
+		return
+	}
+	clearProxyLost()
+	logf("修复完成：系统代理已重新指向隧道（127.0.0.1:" + itoa(int64(st.MixedPort)) + "）")
 }
 
 // healthVerdict is what one data-plane check means for the session: how many
@@ -432,9 +469,6 @@ func stopRecordedCore(st clientState) error {
 // nobody pointing at it — a stray that holds its SOCKS port and keeps dialing
 // through an underlay that is being torn down.
 func stopRecordedPsiphon(st clientState) error {
-	if st.PsiphonPID <= 0 {
-		return nil
-	}
 	cDir, err := coreDir()
 	if err != nil {
 		return err
@@ -445,7 +479,17 @@ func stopRecordedPsiphon(st clientState) error {
 		// exe was moved) must not abort the rest of the teardown.
 		return err
 	}
-	return core.KillByPID(st.PsiphonPID, exe)
+	if st.PsiphonPID > 0 {
+		if kerr := core.KillByPID(st.PsiphonPID, exe); kerr != nil {
+			return kerr
+		}
+	}
+	// Sweep the rest by image path. state.json carries one pid, and a restart
+	// that never got to record its own (see restartPsiphon) leaves the previous
+	// process alive holding the bolt datastore lock — the next launch then exits
+	// before its SOCKS port opens, which reads as "psiphon failed to start".
+	core.KillStaleCores(exe)
+	return nil
 }
 
 // nextCandidates is the working-and-not-yet-tried set a repair may attempt,
@@ -1008,6 +1052,11 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 		// session is still repaired, but the guard must not switch WinINET back
 		// on behind their back.
 		noProxyRepair bool
+		// failOpenOwned records that WE switched the proxy off to let the host
+		// reach the internet during a repair. Without it the next tick reads
+		// "proxy is off" as a user decision, refuses to take it back, and the
+		// session stays un-proxied until someone clicks connect again.
+		failOpenOwned bool
 	)
 	for {
 		select {
@@ -1049,18 +1098,37 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 			// proxy the user switched off is left off, because winning that
 			// tug-of-war against the person using the machine is worse.
 			if !core.SystemProxyPointsElsewhere(st.MixedPort) {
-				markProxyLost(st)
-				if res.OK {
-					fails = 0
-					if !proxyLostLogged {
-						proxyLostLogged = true
-						logf("系统代理已关闭，本次会话不再经过代理（隧道仍在运行，可在设置里重新开启）")
+				// The proxy is off. Whose decision was that?
+				//
+				// If fail-open switched it off for a repair, the tunnel coming
+				// back means it is our job to put it back. Treating that as "the
+				// user turned it off" is what left a healthy tunnel un-proxied
+				// overnight on 2026-12-12.
+				if failOpenOwned {
+					markProxyLost(st)
+					if res.OK {
+						restoreHostProxyAfterRepair(st, logf)
+						failOpenOwned = false
+						fails = 0
+						proxyLostLogged = false
+						continue
 					}
-					continue
+					// Tunnel still dead: keep repairing, and keep ownership of
+					// the proxy so the successful repair restores it.
+				} else {
+					markProxyLost(st)
+					if res.OK {
+						fails = 0
+						if !proxyLostLogged {
+							proxyLostLogged = true
+							logf("系统代理已关闭，本次会话不再经过代理（隧道仍在运行，可在设置里重新开启）")
+						}
+						continue
+					}
+					// Proxy off and the tunnel dead: repair, but do not silently
+					// re-enable a proxy the user turned off.
+					noProxyRepair = true
 				}
-				// Proxy off and the tunnel dead: repair, but do not silently
-				// re-enable a proxy the user turned off.
-				noProxyRepair = true
 			}
 			tookBack := false
 			if !noProxyRepair && proxyTakebackDue(proxyTakebacks, lastProxyTry, time.Now()) {
@@ -1070,6 +1138,10 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 					logf(fmt.Sprintf("系统代理被其它程序改动，已恢复（第 %d 次）", proxyTakebacks))
 					clearProxyLost()
 					proxyLostLogged = false
+					// The proxy points at us again, so whatever we owed the host
+					// from a previous fail-open is settled.
+					failOpenOwned = false
+					noProxyRepair = false
 					tookBack = true
 				}
 			}
@@ -1118,7 +1190,14 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 		// aimed at the dead mixed port, every program on the box is offline
 		// while the repair runs. startAndVerify re-installs the proxy once the
 		// new tunnel verifies, so this is always temporary.
-		failOpenHostProxy(st, logf)
+		if failOpenHostProxy(st, logf) {
+			failOpenOwned = true
+			// The proxy is off by our own hand now; the take-back budget is for
+			// foreign grabs, not for our own temporary removal.
+			proxyTakebacks = 0
+			lastProxyTry = time.Time{}
+			proxyLostLogged = false
+		}
 		// An OpenVPN session is repaired by rotating the VPN Gate relay, not by
 		// rotating the underlay: the relay is the part that churns, and a bare
 		// WARP re-connect would silently drop the exit the user chose.
@@ -1128,6 +1207,8 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 			}
 			logf("OpenVPN 出口失效：更换 VPN Gate 节点并重建会话…")
 			if _, ok := repairOpenVPNOnce(ctx, st, logf); ok {
+				restoreHostProxyAfterRepair(st, logf)
+				failOpenOwned = false
 				fails = 0
 				continue
 			}
@@ -1179,6 +1260,8 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 				tried := map[string]bool{}
 				if _, ok := repairOnce(ctx, repairOpts, st.Endpoint, tried, logf); ok {
 					logf("已在新的基础端点上恢复 Psiphon 会话")
+					restoreHostProxyAfterRepair(st, logf)
+					failOpenOwned = false
 					psiphonUnderlayFails = 0
 					fails = 0
 					continue
@@ -1188,6 +1271,8 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 				repairOpts.scanNow = true
 				if _, ok := repairOnce(ctx, repairOpts, st.Endpoint, tried, logf); ok {
 					logf("已在新的基础端点上恢复 Psiphon 会话")
+					restoreHostProxyAfterRepair(st, logf)
+					failOpenOwned = false
 					psiphonUnderlayFails = 0
 					fails = 0
 					continue
@@ -1221,6 +1306,11 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 				logf("重启 Psiphon 失败: " + perr.Error())
 			} else if r := checkDataPlane(st.MixedPort, st.Family); r.OK {
 				logf("Psiphon 重启后数据面已恢复")
+				// The sidecar is back and the data plane answers, but the host
+				// proxy is still off from fail-open: a browser sees a dead
+				// internet over a tunnel that is actually fine. Put it back.
+				restoreHostProxyAfterRepair(st, logf)
+				failOpenOwned = false
 				psiphonRestarts = 0
 			} else {
 				logf("Psiphon 重启后数据面仍不通")
@@ -1236,6 +1326,8 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 			return nil
 		}
 		if _, ok := repairOnce(ctx, repairOpts, st.Endpoint, tried, logf); ok {
+			restoreHostProxyAfterRepair(st, logf)
+			failOpenOwned = false
 			continue
 		}
 		// Every cached candidate failed: the cache is stale as a whole. One
@@ -1244,6 +1336,8 @@ func runHealthGuardCmd(ctx context.Context, opts options) error {
 		logf("缓存端点全部失活，重新扫描…")
 		repairOpts.scanNow = true
 		if _, ok := repairOnce(ctx, repairOpts, st.Endpoint, tried, logf); ok {
+			restoreHostProxyAfterRepair(st, logf)
+			failOpenOwned = false
 			continue
 		}
 		// Not every exhausted repair means the network gave up on us - the

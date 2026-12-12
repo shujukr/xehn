@@ -4,7 +4,7 @@
 > 逐版本的原始发布说明在 `release/release-notes-*.md`，两者互为索引：
 > 这份讲「为什么改、改完怎么验证」，发布说明讲「当时怎么跟用户解释」。
 >
-> 最后更新：2026-12-11（1.1.67）
+> 最后更新：2026-12-12（1.1.68）
 
 ---
 
@@ -22,6 +22,8 @@
 
 | 你看到的 | 大概率是 | 版本 |
 |---|---|---|
+| 故障恢复后网页还是打不开，窗口却显示「已连接」 | fail-open 关了代理，修复成功后没有挂回；守护把自己关代理误判成用户关的 | **1.1.68** |
+| 连接时报 `psiphon process exited before SOCKS was ready`，5 个端点全失败 | 孤儿 psiphon 占住 bolt 数据目录锁，新进程启动即退出 | **1.1.68** |
 | 代理软件一出问题，全机所有程序都断网 | 系统代理仍指向死掉的核心端口；核心崩溃时 watchdog 只静默退出 | **1.1.67** |
 | 挂机时隧道断了、守护「没起作用」 | 守护把「系统代理被其它程序抢占」当成隧道死亡，主动 giveUp 杀活会话 | **1.1.67** |
 | 自动重连成功过一次，之后再没人管 | giveUpAndMaybeReconnect 重建成功后守护进程直接 return 退出 | **1.1.67** |
@@ -74,6 +76,66 @@
 ---
 
 ## 2. 版本档案
+
+### 1.1.68 — 修复后代理没挂回、孤儿 Psiphon 锁死数据目录
+
+| 文件 | SHA256 |
+|---|---|
+| `XEHN-1.1.68-win64.zip` | 见 `release/SHA256SUMS-1.1.68.txt` |
+| `xehn.exe` | 见同一文件 |
+
+完整说明见 `release/release-notes-1.1.68-proxy-restore-stale-psiphon.md`。
+
+#### ① fail-open 只有一半
+
+`failOpenHostProxy()` 在隧道故障时关掉系统代理，避免全机断网——这部分 1.1.67 做对了。
+但修复成功后没有任何路径把它挂回去，除了走 `startAndVerify()` 的那几条。
+
+2026-12-12 02:02 的日志：Psiphon 在 12 秒后重启成功、数据面恢复，代理却一直关着，
+到早上 08:21 整整 6 小时浏览器全在直连，窗口还显示「已连接」。
+
+根因有两层：
+
+1. `restartPsiphon()` 只重启 sidecar，不碰 WinINET；
+2. 下一轮循环看到代理是关的，走 `!SystemProxyPointsElsewhere` 分支，
+   把「我自己关的」当成「用户关的」，于是永远不挂回。
+
+修法：`failOpenHostProxy()` 返回 `bool`，守护用 `failOpenOwned` 记住所有权；
+新增 `restoreHostProxyAfterRepair()` 接进全部 5 条修复成功路径。
+
+#### ② 孤儿 Psiphon 占住 bolt 锁
+
+`psiphon-tunnel-core` 对 `<dataRoot>/datastore/psiphon.boltdb` 持排他锁，生命周期等于进程。
+02:02 重启的 psiphon 一直活着，而 `state.psiphon_pid` 为空，`restartPsiphon` 的清理
+因为 `prev.PsiphonPID > 0` 不成立而整个跳过。
+
+新连接启动的 psiphon 拿不到锁，秒退，日志报
+`psiphon process exited before SOCKS was ready`——读起来像网络问题。
+
+修法：`Psiphon.Start()`、`restartPsiphon()`、`stopRecordedPsiphon()` 三处都按镜像路径
+清理（`core.KillStaleCores` 逐个校验 exe 路径，不会误杀复用 pid），清理后等 300ms 释放锁。
+
+#### 实测
+
+杀核心走 underlay 重建：
+
+| 时刻 | 现象 |
+|---|---|
+| 08:31:07 | watchdog 还原代理，`ProxyEnable=0` |
+| 08:32:09 | 新端点验证通过，`设置系统代理…`，`ProxyEnable=1` |
+
+孤儿清理：启动前 psiphon.exe 有 2 个实例，启动后 1 个，`state.psiphon_pid` 与实际一致。
+
+分流未受影响：`gstatic=204`、`baidu=200`、百度解析 `180.101.49.44`。
+
+#### 回归测试
+
+`TestRestoreHostProxyAfterRepair`、`TestRestoreHostProxyLeavesForeignProxyAlone`、
+`TestFailOpenReportsOwnership`、`TestFailOpenSilentForTunAndNoProxy`、
+`TestRestartPsiphonSweepsUnrecordedOrphans`、`TestStopRecordedPsiphonSweepsByImage`、
+`TestPsiphonStartReapsBeforeTakingTheLock`。其中 4 条做过负向验证。
+
+---
 
 ### 1.1.67 — 代理故障不再拖垮全机、守护不再自己杀会话
 

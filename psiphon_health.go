@@ -4,9 +4,30 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"time"
 
 	"github.com/xhwarp/warp-client/internal/core"
 )
+
+// killStalePsiphon reaps every psiphon.exe started from exePath, including ones
+// state.json never recorded, and reports whether anything was killed.
+//
+// psiphon-tunnel-core takes an exclusive bolt lock on
+// <dataRoot>/datastore/psiphon.boltdb for its entire life. A sidecar that
+// outlived its bookkeeping — a crash before saveState, a guard restart that
+// raced the writer, the fail-open path — keeps that lock, and the next launch
+// dies in under a second without ever opening its SOCKS port. The caller then
+// reports "psiphon process exited before SOCKS was ready", which blames the
+// network for an orphan.
+//
+// KillStaleCores verifies the image path per pid, so a recycled pid is never
+// touched.
+func killStalePsiphon(exePath string) bool {
+	if exePath == "" {
+		return false
+	}
+	return core.KillStaleCores(exePath) > 0
+}
 
 // Psiphon exit health repair (V1).
 //
@@ -76,6 +97,27 @@ func restartPsiphon(ctx context.Context, st clientState, logf func(string)) erro
 	if prev, err := loadState(); err == nil && prev.PsiphonPID > 0 {
 		if kerr := stopRecordedPsiphon(prev); kerr != nil {
 			logf(fmt.Sprintf("停止旧 Psiphon 失败: %v", kerr))
+		}
+	}
+	// A Psiphon that outlived its recorded PID must still die before the new one
+	// starts. psiphon-tunnel-core takes an exclusive bolt lock on
+	// <dataRoot>/datastore/psiphon.boltdb: the second process exits immediately,
+	// WaitForSocks reports "exited before SOCKS was ready", and the repair looks
+	// like a tunnel failure when the real cause is an orphan holding the lock.
+	//
+	// state.json can be missing the pid for legitimate reasons — a connect that
+	// died before saveState, a guard restart racing the writer, or the fail-open
+	// path this function is usually called from. Sweep by image path instead of
+	// trusting the record.
+	if cDir, derr := coreDir(); derr == nil {
+		if exe, eerr := resolvePsiphonExe(options{}, cDir); eerr == nil {
+			if killStalePsiphon(exe) {
+				logf("清理了残留 Psiphon 进程（未记录在 state 中，会占住数据目录锁）")
+				// The datastore lock is released asynchronously with the process
+				// exit; give the kernel a moment so the new launch does not lose
+				// the same race.
+				time.Sleep(300 * time.Millisecond)
+			}
 		}
 	}
 	l, err := psiphonLaunchFromState(st)

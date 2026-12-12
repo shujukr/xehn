@@ -240,6 +240,21 @@ func (p *Psiphon) Start(ctx context.Context, l psiphonLaunch) error {
 		p.mu.Unlock()
 		return fmt.Errorf("psiphon: data dir: %w", err)
 	}
+	// psiphon-tunnel-core holds an exclusive bolt lock on
+	// <DataDir>/datastore/psiphon.boltdb for its whole life. A sidecar that
+	// outlived its bookkeeping — a crash before saveState, a guard restart that
+	// raced the writer, the fail-open path — keeps that lock, and the process we
+	// are about to start dies in under a second with no SOCKS port. The caller
+	// then reports "psiphon process exited before SOCKS was ready", which points
+	// at the network instead of at the orphan.
+	//
+	// Every launch goes through Start, so this is the one place that cannot be
+	// skipped: sweep any sidecar from this install before taking the lock.
+	if killStalePsiphon(l.ExePath) {
+		// The lock is released as the process object is signalled; a short pause
+		// keeps the new launch from losing the same race.
+		time.Sleep(300 * time.Millisecond)
+	}
 	cfg, err := buildPsiphonConfig(l)
 	if err != nil {
 		p.mu.Unlock()
